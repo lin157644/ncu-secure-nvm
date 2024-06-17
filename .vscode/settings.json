@@ -1,0 +1,31 @@
+{
+    "files.associations": {
+        "unistd.h": "c",
+        "stdio.h": "c",
+        "fuse.h": "c",
+        "errno.h": "c",
+        "stat.h": "c",
+        "evp.h": "c",
+        "typeinfo": "c",
+        "assert.h": "c",
+        "conf.h": "c",
+        "err.h": "c",
+        "string.h": "c",
+        "stdlib.h": "c",
+        "stdbool.h": "c",
+        "fuse_log.h": "c",
+        "fuse_opt.h": "c",
+        "enc.h": "c",
+        "aes.h": "c"
+    },
+    "files.exclude": {
+        "**/fusemnt": true,
+    },
+    "search.exclude": {
+        "**/fusemnt": true,
+    },
+    "cSpell.words": [
+        "bcolors",
+        "utimens"
+    ]
+}
