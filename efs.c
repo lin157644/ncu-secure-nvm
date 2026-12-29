@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <fuse3/fuse.h>
 #include <fuse3/fuse_opt.h>
 #include <stdbool.h>
@@ -19,6 +20,10 @@
 
 char *store_point;
 char *password;
+
+// The metadata key is derived from the password and this salt once per mount
+static unsigned char meta_salt[KDF_SALT_LEN];
+static unsigned char meta_key[32];
 
 struct efs_config config;
 
@@ -71,15 +76,23 @@ char *prefix_path(const char *path) {
 }
 
 /**
+ * @brief Check if the path fits in efs_file.name, including the null terminator
+ *
+ * @param path
+ * @return bool
+ */
+bool is_name_too_long(const char *path) {
+    return strlen(path + 1) >= sizeof(((efs_file *)0)->name);
+}
+
+/**
  * @brief Add a directory to the file list
  *
  * @param dir_name
  */
 void add_dir(const char *dir_name) {
     dir_name++;  // Eliminating "/" in the path
-    efs_file *dir = &META_DATA->file_list.files[META_DATA->file_list.len++];
-    dir->stats = IS_VALID | IS_DIR;
-    dir->size = 0;
+    efs_file *dir = list_add(&META_DATA->file_list, &(efs_file){.stats = IS_VALID | IS_DIR, .size = 0});
     strcpy(dir->name, dir_name);
 }
 
@@ -269,7 +282,7 @@ static int efs_read(const char *path, char *buffer, size_t size, off_t offset, s
     if (file == NULL)
         return -errno;
 
-    if (file->size == 0 || (file->stats & IS_PHYSICAL) == 0)
+    if (offset >= file->size || (file->stats & IS_PHYSICAL) == 0)
         return 0;
 
     FILE *fp = fopen(prefix_path(path), "r");
@@ -283,6 +296,7 @@ static int efs_read(const char *path, char *buffer, size_t size, off_t offset, s
     unsigned char *content = (unsigned char *)malloc(file_len);
     unsigned char *decrypted_text = (unsigned char *)calloc(sizeof(char), file_len);
     fread(content, 1, file_len, fp);
+    fclose(fp);
     int decrypted_text_len = decrypt(content, file_len, file->key, file->iv, decrypted_text);
 
     int read_len = min(size, file->size - offset);
@@ -300,6 +314,10 @@ static int efs_mkdir(const char *path, mode_t mode) {
         return -EEXIST;
     }
 
+    if (is_name_too_long(path)) {
+        return -ENAMETOOLONG;
+    }
+
     add_dir(path);
 
     int status = mkdir(prefix_path(path), 0777);
@@ -314,6 +332,10 @@ static int efs_mkdir(const char *path, mode_t mode) {
 static int efs_mknod(const char *path, mode_t mode, dev_t rdev) {
     if (get_file_ptr(path) != NULL) {
         return -EEXIST;
+    }
+
+    if (is_name_too_long(path)) {
+        return -ENAMETOOLONG;
     }
 
     add_file(path);
@@ -343,15 +365,17 @@ static int efs_write(const char *path, const char *buffer, size_t size, off_t of
 
         // file_size = max(get_file_length(fp), offset + size);
         plain_data = (unsigned char *)calloc(max(physical_file_len, offset + size), sizeof(char));
-        ciphertext = (unsigned char *)malloc(max(physical_file_len, offset + size) / AES_BLK_SIZE * (AES_BLK_SIZE + 1));
+        ciphertext = (unsigned char *)malloc(AES_CIPHERTEXT_LEN(max(physical_file_len, offset + size)));
         fread(ciphertext, 1, physical_file_len, fp);
         plain_data_len = decrypt(ciphertext, get_file_length(fp), file->key, file->iv, plain_data);
         memcpy(plain_data + offset, buffer, size);
+        // The write may extend the file
+        plain_data_len = max(plain_data_len, offset + size);
         fclose(fp);
     } else {
         // To prevent the offset != 0 case
-        plain_data = (unsigned char *)malloc(sizeof(char) * (offset + size));
-        ciphertext = (unsigned char *)malloc((offset + size) / AES_BLK_SIZE * (AES_BLK_SIZE + 1));
+        plain_data = (unsigned char *)calloc(offset + size, sizeof(char));
+        ciphertext = (unsigned char *)malloc(AES_CIPHERTEXT_LEN(offset + size));
         memcpy(plain_data + offset, buffer, size);
         plain_data_len = offset + size;
     }
@@ -369,6 +393,60 @@ static int efs_write(const char *path, const char *buffer, size_t size, off_t of
     return size;
 }
 
+/** Change the size of a file
+ *  The content is padded with zeros when the file grows.
+ */
+static int efs_truncate(const char *path, off_t size, struct fuse_file_info *fi) {
+    DPRINTF("truncate(%s)\n", path);
+
+    efs_file *file = get_file_ptr(path);
+    if (file == NULL) {
+        return -ENOENT;
+    }
+
+    if (size == file->size) {
+        return 0;
+    }
+
+    unsigned char *plain_data;
+
+    if (file->stats & IS_PHYSICAL) {
+        char *full_path = prefix_path(path);
+        FILE *fp = fopen(full_path, "r");
+        free(full_path);
+        if (fp == NULL) {
+            perror("fopen");
+            return -errno;
+        }
+
+        int physical_file_len = get_file_length(fp);
+
+        unsigned char *old_ciphertext = (unsigned char *)malloc(physical_file_len);
+        plain_data = (unsigned char *)calloc(max(physical_file_len, size), sizeof(char));
+        fread(old_ciphertext, 1, physical_file_len, fp);
+        fclose(fp);
+        decrypt(old_ciphertext, physical_file_len, file->key, file->iv, plain_data);
+        free(old_ciphertext);
+    } else {
+        plain_data = (unsigned char *)calloc(size, sizeof(char));
+    }
+
+    unsigned char *ciphertext = (unsigned char *)malloc(AES_CIPHERTEXT_LEN(size));
+    int cipher_len = encrypt(plain_data, size, file->key, file->iv, ciphertext);
+    bool written = write_to_file(path, ciphertext, cipher_len);
+
+    free(ciphertext);
+    free(plain_data);
+
+    if (!written) {
+        return -EIO;
+    }
+
+    file->size = size;
+
+    return 0;
+}
+
 static int efs_unlink(const char *path) {
     DPRINTF("unlink(%s)\n", path);
 
@@ -376,10 +454,8 @@ static int efs_unlink(const char *path) {
     if (file == NULL) {
         return -ENOENT;
     }
-    efs_file_list *file_list = &META_DATA->file_list;
 
-    list_del(file_list, file);
-
+    // list_del() shifts the list, so file must not be used after it
     if (file->stats & IS_PHYSICAL) {
         int status = unlink(prefix_path(path));
         if (status == -1) {
@@ -388,6 +464,8 @@ static int efs_unlink(const char *path) {
         }
     }
 
+    list_del(&META_DATA->file_list, file);
+
     return 0;
 }
 
@@ -395,7 +473,11 @@ static int efs_open(const char *path, struct fuse_file_info *fi) {
     DPRINTF("open(%s)\n", path);
 
     // Store the file handler in fi->fh
-    // int flags = fi->flags;
+
+    // libfuse passes O_TRUNC to open() instead of calling truncate()
+    if (fi->flags & O_TRUNC) {
+        return efs_truncate(path, 0, fi);
+    }
 
     return 0;
 }
@@ -434,10 +516,12 @@ static int efs_rmdir(const char *path) {
 static int efs_create(const char *path, mode_t mode, struct fuse_file_info *fi) {
     DPRINTF("create(%s)\n", path);
 
-    efs_mknod(path, mode, 0);
-    efs_open(path, fi);
+    int status = efs_mknod(path, mode, 0);
+    if (status != 0) {
+        return status;
+    }
 
-    return 0;
+    return efs_open(path, fi);
 }
 
 /**
@@ -451,7 +535,8 @@ static int efs_utimens(const char *path, const struct timespec tv[2],
 }
 
 bool load_metadata(efs_meta *metadata) {
-    // Load metadata from disk decrypting it with the password
+    // Load metadata from disk decrypting it with the key derived from the password
+    // Layout: salt | IV | ciphertext
     FILE *meta_file = fopen(prefix_path("/efs.metadata"), "r");
     if (meta_file == NULL) {
         perror("fopen");
@@ -460,6 +545,7 @@ bool load_metadata(efs_meta *metadata) {
 
     int file_size = get_file_length(meta_file);
     if (file_size == 0) {
+        fclose(meta_file);
         return false;
     }
 
@@ -467,13 +553,19 @@ bool load_metadata(efs_meta *metadata) {
 
     unsigned char *cyphered_data = (unsigned char *)malloc(file_size);
     unsigned char *plain_data = (unsigned char *)malloc(file_size);
+    fread(meta_salt, 1, KDF_SALT_LEN, meta_file);
     fread(iv, 1, 16, meta_file);
-    fread(cyphered_data, 1, file_size - 16, meta_file);
-    int plain_data_len = decrypt(cyphered_data, file_size - 16, (unsigned char *)password, iv, plain_data);
+    int cyphered_data_len = fread(cyphered_data, 1, file_size, meta_file);
+    fclose(meta_file);
+
+    derive_key(password, meta_salt, meta_key);
+    int plain_data_len = decrypt(cyphered_data, cyphered_data_len, meta_key, iv, plain_data);
     memcpy(metadata, plain_data, sizeof(efs_meta));
     metadata->file_list.files = (efs_file *)calloc(metadata->file_list.cap, sizeof(efs_file));
     assert(metadata->file_list.cap * sizeof(efs_file) + sizeof(efs_meta) == plain_data_len);
     memcpy(metadata->file_list.files, plain_data + sizeof(efs_meta), metadata->file_list.cap * sizeof(efs_file));
+    free(cyphered_data);
+    free(plain_data);
     return true;
 }
 
@@ -484,9 +576,9 @@ void *efs_init(struct fuse_conn_info *conn, struct fuse_config *conf) {
     // Create metadata
     efs_meta *metadata = (efs_meta *)calloc(1, sizeof(efs_meta));
 
-    if (access(prefix_path("/efs.metadata"), F_OK | R_OK | W_OK) == 0) {
-        load_metadata(metadata);
-    } else {
+    if (access(prefix_path("/efs.metadata"), F_OK | R_OK | W_OK) != 0 || !load_metadata(metadata)) {
+        generate_salt(meta_salt);
+        derive_key(password, meta_salt, meta_key);
         metadata->file_list.files = (efs_file *)calloc(128, sizeof(efs_file));
         metadata->file_list.cap = 128;
         metadata->file_list.len = 0;
@@ -505,7 +597,7 @@ void efs_destory(void *private_data) {
     int total_size = sizeof(efs_meta) + META_DATA->file_list.cap * sizeof(efs_file);
 
     unsigned char *plain_data = (unsigned char *)malloc(total_size);
-    unsigned char *cyphered_data = (unsigned char *)malloc(total_size / AES_BLK_SIZE * (AES_BLK_SIZE + 1) + 16);
+    unsigned char *cyphered_data = (unsigned char *)malloc(AES_CIPHERTEXT_LEN(total_size));
 
     FILE *meta_file = fopen(prefix_path("/efs.metadata"), "w");
     if (meta_file == NULL) {
@@ -515,8 +607,9 @@ void efs_destory(void *private_data) {
     memcpy(plain_data, META_DATA, sizeof(efs_meta));
     memcpy(plain_data + sizeof(efs_meta), META_DATA->file_list.files, META_DATA->file_list.cap * sizeof(efs_file));
 
-    int cyphered_data_len = encrypt(plain_data, total_size, (unsigned char *)password, iv, cyphered_data);
+    int cyphered_data_len = encrypt(plain_data, total_size, meta_key, iv, cyphered_data);
 
+    fwrite(meta_salt, 1, KDF_SALT_LEN, meta_file);
     fwrite(iv, 1, 16, meta_file);
     fwrite(cyphered_data, 1, cyphered_data_len, meta_file);
 
@@ -537,6 +630,7 @@ static struct fuse_operations operations = {
     .mknod = efs_mknod,
     .read = efs_read,
     .write = efs_write,
+    .truncate = efs_truncate,
     .create = efs_create, /* Optional: mknod() + open() */
     .unlink = efs_unlink, /* Remove a file */
 
@@ -563,5 +657,9 @@ int main(int argc, char *argv[]) {
     struct fuse_args args = FUSE_ARGS_INIT(argc, argv);
     memset(&config, 0, sizeof(config));
     fuse_opt_parse(&args, &config, efs_opts, efs_opt_proc);
+    if (config.password == NULL || config.store_point == NULL) {
+        fprintf(stderr, "Usage: %s -P <password> -S <store> [FUSE options] <mount point>\n", argv[0]);
+        return 1;
+    }
     return fuse_main(args.argc, args.argv, &operations, NULL);
 }

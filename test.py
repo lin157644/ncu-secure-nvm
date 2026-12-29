@@ -1,3 +1,4 @@
+import errno
 import os
 from functools import partial
 from typing import Callable
@@ -78,6 +79,47 @@ def write_file():
     with open(to_path("test1.txt"), "r") as f:
         s = f.read()
         assert s == "Hello, World!", f.read()
+
+
+@TestRunner.test
+def append_file():
+    """Append to a file"""
+    with open(to_path("test1.txt"), "a") as f:
+        f.write(" This is longer than one AES block.")
+    with open(to_path("test1.txt"), "r") as f:
+        s = f.read()
+        assert s == "Hello, World! This is longer than one AES block.", s
+
+
+@TestRunner.test
+def overwrite_file():
+    """Overwrite a file with shorter content"""
+    with open(to_path("test1.txt"), "w") as f:
+        f.write("new")
+    with open(to_path("test1.txt"), "r") as f:
+        s = f.read()
+        assert s == "new", s
+
+
+@TestRunner.test
+def truncate_file():
+    """Shrink and grow a file"""
+    os.truncate(to_path("test1.txt"), 1)
+    os.truncate(to_path("test1.txt"), 20)
+    with open(to_path("test1.txt"), "rb") as f:
+        s = f.read()
+        assert s == b"n" + b"\0" * 19, s
+
+
+@TestRunner.test
+def long_name():
+    """Reject a name that does not fit in the metadata"""
+    try:
+        os.mknod(to_path("a" * 255))
+    except OSError as e:
+        assert e.errno == errno.ENAMETOOLONG, e
+    else:
+        assert False, "255 character name was accepted"
 
 
 @TestRunner.test

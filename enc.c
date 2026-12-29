@@ -3,6 +3,7 @@
 #include <openssl/aes.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <string.h>
 
 /**
@@ -15,30 +16,46 @@ static void handleErrors(void) {
 }
 
 /**
- * @brief Generate a random AES key
- * @details We use unsafe random number generator for simplicity
- * @details Use of /dev/urandom is recommended for security
+ * @brief Generate a random AES-256 key with OpenSSL's CSPRNG
  *
  * @param key
  */
 void generate_aes_key(unsigned char *key) {
-    int i;
-    for (i = 0; i < 32; i++) {
-        key[i] = rand() % 256;
-    }
+    if (1 != RAND_bytes(key, 32))
+        handleErrors();
 }
 
 /**
- * @brief Generate a random AES IV
- * @details We use a fix IV for simplicity
+ * @brief Generate a random AES IV with OpenSSL's CSPRNG
  *
  * @param iv
  */
 void generate_aes_iv(unsigned char *iv) {
-    int i;
-    for (i = 0; i < 16; i++) {
-        iv[i] = rand() % 256;
-    }
+    if (1 != RAND_bytes(iv, 16))
+        handleErrors();
+}
+
+/**
+ * @brief Generate a random salt for derive_key()
+ *
+ * @param salt
+ */
+void generate_salt(unsigned char *salt) {
+    if (1 != RAND_bytes(salt, KDF_SALT_LEN))
+        handleErrors();
+}
+
+/**
+ * @brief Derive an AES-256 key from a password of any length (PBKDF2-HMAC-SHA256)
+ *
+ * @param password
+ * @param salt
+ * @param key
+ */
+void derive_key(const char *password, const unsigned char *salt, unsigned char *key) {
+    if (1 != PKCS5_PBKDF2_HMAC(password, strlen(password), salt, KDF_SALT_LEN, KDF_ITERATIONS,
+                               EVP_sha256(), 32, key))
+        handleErrors();
 }
 
 int encrypt(const unsigned char *plaintext, int plaintext_len, unsigned char *key,
